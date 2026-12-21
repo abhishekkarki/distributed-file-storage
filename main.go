@@ -1,7 +1,3 @@
 package main
 
-import "fmt"
-
-func main() {
-	fmt.Println("Hello abhi!")
-}
+func main() {}
