@@ -4,9 +4,13 @@ package main
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const defaultRoot = "dfs_data"
@@ -72,4 +76,66 @@ func (s *Store) Has(key string) bool {
 // Write streams r to disk under key and returns the number of bytes written.
 // It writes to a temp file first and renames it, so readers never see a
 // half-written file.
-func (s *Store) Write(key string, r io.Reader) (n int64, err error) {}
+func (s *Store) Write(key string, r io.Reader) (n int64, err error) {
+	dir, file := s.locate(key)
+	if err = os.MkdirAll(dir, 0o755); err != nil {
+		return 0, err
+	}
+
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+
+	if n, err = io.Copy(tmp, r); err != nil {
+		return n, fmt.Errorf("store: write %q: %w", key, err)
+	}
+	if err = tmp.Close(); err != nil {
+		return n, err
+	}
+	if err = os.Rename(tmp.Name(), file); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// Read opens the blob for key. The caller must Close the reader.
+func (s *Store) Read(key string) (int64, io.ReadCloser, error) {
+	_, file := s.locate(key)
+	f, err := os.Open(file)
+	if err != nil {
+		return 0, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return 0, nil, err
+	}
+	return fi.Size(), f, nil
+}
+
+// Delete removes the blob  and directories that become empty.
+// Deleting a missing key is not an error (it keeps broadcasts idempotent).
+func (s *Store) Delete(key string) error {
+	_, file := s.locate(key)
+	if err := os.Remove(file); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	root := filepath.Clean(s.Root)
+	for dir := filepath.Dir(file); dir != root && strings.HasPrefix(dir, root); dir = filepath.Dir(dir) {
+		if err := os.Remove(dir); err != nil {
+			break // directory not empty (or already gone): stop pruning
+		}
+	}
+	return nil
+}
+
+// Clear removes everything under the root. Handy in tests.
+func (s *Store) Clear() error { return os.RemoveAll(s.Root) }
